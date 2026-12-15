@@ -13,18 +13,24 @@ import streamlit as st
 st.set_page_config(page_title="Brand Analysis", page_icon="📊", layout="wide")
 sns.set_theme(style="whitegrid")
 
-ATTRIBUTES = [
-    "Tastes_Delicious",
-    "Creamy_Smooth",
-    "Rich_Chocolatey",
-    "Crunchy",
-    "Good_For_Gifting",
-    "Fun_To_Share",
-    "Good_For_Kids",
-    "Value_For_Money",
-    "Satisfies_Hunger",
-    "Premium_Quality",
-]
+ID_LIKE_PATTERN = re.compile(
+    r"(^|[_\s])(id|respondent|resp|serial|date|weight|wt|age|gender|region|city)($|[_\s])"
+)
+
+
+def detect_attribute_columns(df: pd.DataFrame):
+    """Every numeric column except Wave, Brand and ID-like columns."""
+    cols = []
+    for c in df.columns:
+        name = str(c).strip().lower()
+        if name in ("wave", "brand") or name.startswith("unnamed") or ID_LIKE_PATTERN.search(name):
+            continue
+        numeric = pd.to_numeric(df[c], errors="coerce")
+        if numeric.notna().mean() >= 0.5:
+            cols.append(c)
+    return cols
+
+
 WAVE_PERIOD_LABELS = ["Jan-Mar 2025", "Apr-Jun 2025", "Jul-Sep 2025", "Oct-Dec 2025"]
 ALL_WAVES = "__ALL_WAVES__"
 OUTPUT_OPTIONS = ["Difference Table", "Attribute rating", "Profile", "Perceptual Map"]
@@ -256,8 +262,8 @@ def build_excel(observed_tables, expected_tables, difference_tables) -> bytes:
 # ---------------------------------------------------------------------------
 # Main analysis + rendering
 # ---------------------------------------------------------------------------
-def run_brand_analysis(df, waves, wave_label_map, selected_brand, selected_wave,
-                       competition_mode, selected_outputs):
+def run_brand_analysis(df, waves, wave_label_map, attributes, selected_brand,
+                       selected_wave, competition_mode, selected_outputs):
     if not selected_outputs:
         st.warning("Please select at least one output option.")
         return
@@ -284,14 +290,10 @@ def run_brand_analysis(df, waves, wave_label_map, selected_brand, selected_wave,
             st.info(f"No records found for {wave}.")
             continue
 
-        # Full-wave tables so Expected values reflect the full market
-        observed = calculate_top2_table(wave_data, ATTRIBUTES)
+        # Full-market tables first so Expected values reflect all brands/attributes
+        observed = calculate_top2_table(wave_data, attributes)
         expected = calculate_expected_table(observed)
         difference = observed - expected
-
-        observed_tables[wave] = observed
-        expected_tables[wave] = expected
-        difference_tables[wave] = difference
 
         st.divider()
         st.subheader(f"{selected_brand} | {wave_label_map.get(wave, wave)}")
@@ -300,24 +302,47 @@ def run_brand_analysis(df, waves, wave_label_map, selected_brand, selected_wave,
             st.warning(f"{selected_brand} is not available in {wave}.")
             continue
 
-        # Competition filter
+        # ---- Competition filter -------------------------------------------
+        # Step 1: attributes where the selected brand has a positive difference
+        # Step 2: brands that are also positive on at least one of those attributes
+        # Step 3: ALL outputs use only those attributes (rows) and brands (columns)
         if competition_mode == "COMPETITOR":
             positive_attrs = difference.index[difference[selected_brand] > 0].tolist()
-            active_brands = get_competitor_brands(difference, selected_brand)
-            shortlisted = [b for b in active_brands if b != selected_brand]
+
+            if not positive_attrs:
+                st.warning(
+                    f"{selected_brand} has no positive attributes in this wave, "
+                    "so there is nothing to compare against competitors."
+                )
+                continue
+
+            shortlisted = [
+                b for b in difference.columns
+                if b != selected_brand and (difference.loc[positive_attrs, b] > 0).any()
+            ]
+            active_brands = [selected_brand] + shortlisted
+
             st.markdown(
-                f"- **Positive attributes:** {', '.join(positive_attrs) if positive_attrs else 'None'}\n"
-                f"- **Shortlisted competitors:** {', '.join(shortlisted) if shortlisted else 'None'}"
+                f"- **Positive attributes ({len(positive_attrs)}):** {', '.join(positive_attrs)}\n"
+                f"- **Shortlisted competitors ({len(shortlisted)}):** "
+                f"{', '.join(shortlisted) if shortlisted else 'None'}"
             )
-            display_difference = difference[active_brands]
+
+            view_observed = observed.loc[positive_attrs, active_brands]
+            view_expected = expected.loc[positive_attrs, active_brands]
+            view_difference = difference.loc[positive_attrs, active_brands]
         else:
-            display_difference = difference
+            view_observed, view_expected, view_difference = observed, expected, difference
+
+        observed_tables[wave] = view_observed
+        expected_tables[wave] = view_expected
+        difference_tables[wave] = view_difference
 
         # Output 1: Difference table
         if "Difference Table" in selected_outputs:
             st.markdown("**Difference Table — Observed minus Expected (percentage points)**")
             styled = (
-                display_difference.style
+                view_difference.style
                 .format("{:+.2f}")
                 .background_gradient(cmap="RdBu_r", vmin=-15, vmax=15, axis=None)
             )
@@ -328,7 +353,7 @@ def run_brand_analysis(df, waves, wave_label_map, selected_brand, selected_wave,
         show_profile = "Profile" in selected_outputs
         if show_rating or show_profile:
             fig = plot_selected_brand_profile(
-                observed, difference, selected_brand, wave,
+                view_observed, view_difference, selected_brand, wave,
                 show_rating=show_rating, show_profile=show_profile,
             )
             if fig is not None:
@@ -338,7 +363,7 @@ def run_brand_analysis(df, waves, wave_label_map, selected_brand, selected_wave,
         # Output 4: Perceptual map
         if "Perceptual Map" in selected_outputs:
             fig, msg = plot_perceptual_map(
-                display_difference, selected_brand, wave, competition_mode
+                view_difference, selected_brand, wave, competition_mode
             )
             if fig is not None:
                 st.pyplot(fig)
@@ -383,14 +408,30 @@ default_sheet = sheet_names.index("Survey_Data") if "Survey_Data" in sheet_names
 with st.sidebar:
     sheet_name = st.selectbox("Sheet", sheet_names, index=default_sheet)
 
-try:
-    raw_df = load_data(file_bytes, sheet_name)
-    df = prepare_data(raw_df, ATTRIBUTES)
-except ValueError as e:
-    st.error(str(e))
+raw_df = load_data(file_bytes, sheet_name)
+
+missing_core = [c for c in ("Wave", "Brand") if c not in raw_df.columns]
+if missing_core:
+    st.error("Missing required columns: " + ", ".join(missing_core))
     with st.expander("Available columns"):
         st.write(raw_df.columns.tolist())
     st.stop()
+
+# Attributes are taken from the Excel columns (editable in the sidebar)
+detected_attributes = detect_attribute_columns(raw_df)
+with st.sidebar:
+    attributes = st.multiselect(
+        "Attribute columns",
+        options=[c for c in raw_df.columns if c not in ("Wave", "Brand")],
+        default=detected_attributes,
+        help="Auto-detected from the Excel columns. Add or remove columns if needed.",
+    )
+
+if not attributes:
+    st.error("Select at least one attribute column in the sidebar.")
+    st.stop()
+
+df = prepare_data(raw_df, attributes)
 
 brands = sorted(df["Brand"].dropna().unique().tolist())
 waves = sorted(df["Wave"].dropna().unique().tolist())
@@ -425,14 +466,21 @@ with st.sidebar:
 # Keep results visible across reruns (e.g. after clicking the download button)
 if run:
     st.session_state["params"] = dict(
-        brand=brand, wave=wave, competition_mode=competition_mode, outputs=outputs
+        brand=brand, wave=wave, competition_mode=competition_mode,
+        outputs=outputs, attributes=list(attributes),
     )
 
 params = st.session_state.get("params")
+
+# Drop stale results if a different file/sheet no longer has these columns
+if params and not all(a in df.columns for a in params["attributes"]):
+    st.session_state.pop("params", None)
+    params = None
+
 if params is None:
     st.info("Choose your filters in the sidebar and click **Run brand analysis**.")
 else:
     run_brand_analysis(
-        df, waves, wave_label_map,
+        df, waves, wave_label_map, params["attributes"],
         params["brand"], params["wave"], params["competition_mode"], params["outputs"],
     )
